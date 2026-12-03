@@ -102,6 +102,7 @@
     // Member-access events
     if (e === 'provisioned' || e === 'granted')   return '✓ Access granted to ' + who + door + '.';
     if (e === 'disabled')                         return 'Suspended access for ' + who + door + ' (payment failed or paused).';
+    if (e === 'plan_paused')                      return 'Paused one plan for ' + who + door + ' — their door stays open because another plan of theirs is still active.';
     if (e === 'revoked')                          return 'Removed access for ' + who + door + '.';
     if (e === 'deleted')                          return "Deleted " + who + "'s hardware user.";
     if (e === 'location_suspended')               return 'Suspended ' + who + ' (location subscription lapsed).';
@@ -193,6 +194,27 @@
       return 'Turning ' + who + "'s door access back on in Kisi.";
     if (e === 'kisi.user.enabled' || e === 'KISI_USER_ENABLED')
       return '✓ Turned ' + who + "'s door access back on in Kisi.";
+    // Wix plan pause / resume (2026-12-03): a pause locks the door for the buyer and everyone on
+    // their plan, nobody deleted; the resume lets them all back in.
+    if (e === 'queue.pause.holder_cascade_queued' || e === 'QUEUE_PAUSE_HOLDER_CASCADE_QUEUED')
+      return 'Plan paused in Wix: locking the door for someone on ' + who + "'s plan too.";
+    if (e === 'queue.resume.holder_cascade_queued' || e === 'QUEUE_RESUME_HOLDER_CASCADE_QUEUED')
+      return 'Plan resumed in Wix: letting someone on ' + who + "'s plan back in too.";
+    if (e === 'queue.pause.holder_cascade_disabled' || e === 'QUEUE_PAUSE_HOLDER_CASCADE_DISABLED'
+        || e === 'queue.resume.holder_cascade_disabled' || e === 'QUEUE_RESUME_HOLDER_CASCADE_DISABLED')
+      return 'Plan paused or resumed for ' + who + ', but the people on their plan were left as they are (switched off by HOLDER_PAUSE_CASCADE).';
+    if (e === 'revoke.payment_failed.other_plan_keeps_access' || e === 'REVOKE_PAYMENT_FAILED_OTHER_PLAN_KEEPS_ACCESS')
+      return 'One of ' + who + "'s plans was paused in Wix, but their door stays open because another plan of theirs is still active.";
+    if (e === 'queue.grant.reenabled_paused_user' || e === 'QUEUE_GRANT_REENABLED_PAUSED_USER')
+      return '✓ ' + who + ' is paying for a plan again, so the door access a pause turned off is back on.';
+    if (e === 'queue.grant.recovered.nothing_to_restore' || e === 'QUEUE_GRANT_RECOVERED_NOTHING_TO_RESTORE')
+      return 'A plan of ' + who + ' was resumed in Wix, but nothing was paused on it, so nothing changed.';
+    if (e === 'queue.revoke.suspended_paused_remaining' || e === 'QUEUE_REVOKE_SUSPENDED_PAUSED_REMAINING')
+      return 'One of ' + who + "'s plans ended while another is paused. Their door is locked and their Kisi account is kept for when that plan resumes.";
+    if (e === 'adapter.finalize_revoke.kept_plan_paused' || e === 'ADAPTER_FINALIZE_REVOKE_KEPT_PLAN_PAUSED')
+      return 'Kept ' + who + "'s Kisi account: another plan of theirs is paused in Wix and may resume.";
+    if (e === 'reconciliation.resume_repair_queued' || e === 'RECONCILIATION_RESUME_REPAIR_QUEUED')
+      return who + ' is paying in Wix again but their door was still paused, so the sweep is turning it back on.';
     if (e === 'kisi.user.create_metadata_missing' || e === 'KISI_USER_CREATE_METADATA_MISSING')
       return who + "'s door access works, but the AccessSync label didn't save on their new Kisi account. " +
         'To fix it, run node scripts/kisi-ownership-migrate.js verify.';

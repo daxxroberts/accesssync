@@ -56,6 +56,11 @@ export function wixPricingPlans_onOrderAutoRenewCanceled(event){ return _send('w
 export function wixPricingPlans_onOrderEnded(event)            { return _send('wixPricingPlans.orderEnded', event); }
 export function wixPricingPlans_onOrderUpdated(event)          { return _send('wixPricingPlans.orderUpdated', event); }
 
+// Pricing Plans — a paused plan locks the door for the buyer and everyone on their plan
+// (nobody is deleted); resuming it lets them all back in.
+export function wixPricingPlans_onOrderPaused(event)          { return _send('wixPricingPlans.orderPaused', event); }
+export function wixPricingPlans_onOrderResumed(event)         { return _send('wixPricingPlans.orderResumed', event); }
+
 // Bookings — confirmation and cancellation
 export function wixBookings_onBookingConfirmed(event)          { return _send('wixBookings.bookingConfirmed', event); }
 export function wixBookings_onBookingCanceled(event)           { return _send('wixBookings.bookingCanceled', event); }

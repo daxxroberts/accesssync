@@ -474,8 +474,8 @@ describe('[P1] DR-052 queue-worker seams — PII-purge ordering (static scan)', 
     // a sibling of the existing targetStatus==='inactive' (M2) branch.
     expect(src).toMatch(/targetStatus === 'disabled'[\s\S]{0,400}memberMailer\.maybeSendAccessSuspendedEmail\([\s\S]*?\)\.catch\(\(\) => \{\}\)/);
     // M5 — restore fires on the payment.recovered early-exit grant branch, after
-    // completeRevoke(memberId, tenantId, 'active').
-    expect(src).toMatch(/completeRevoke\(memberId, tenantId, 'active'\)[\s\S]{0,600}memberMailer\.maybeSendAccessRestoredEmail\([\s\S]*?\)\.catch\(\(\) => \{\}\)/);
+    // completeRevoke(memberId, tenantId, 'active', { sourcePlanId }) — the resumed plan.
+    expect(src).toMatch(/completeRevoke\(memberId, tenantId, 'active'[^)]*\)[\s\S]{0,600}memberMailer\.maybeSendAccessRestoredEmail\([\s\S]*?\)\.catch\(\(\) => \{\}\)/);
   });
 });
 

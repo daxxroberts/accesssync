@@ -38,6 +38,9 @@ jest.mock('../../adapters/hardware-adapter', () => ({
 }));
 
 jest.mock('../../adapters/standard-adapter', () => ({
+  hasPausedSources: jest.fn().mockResolvedValue(false),
+  planPauseState:   jest.fn().mockResolvedValue({ pausable: 1, restorable: 1, otherActive: 0 }),
+  PLAN_PAUSE_REASON: 'plan_paused',
   resolveAndLock:      jest.fn(),
   resolveIdentity:     jest.fn(),
   completeGrant:       jest.fn(),

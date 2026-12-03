@@ -28,6 +28,7 @@ const { decryptApiKey } = require('./crypto-utils');
 const { log } = require('./logger');
 const { getTraceId, getActor } = require('./trace-context');
 const { logMemberAccessEvent } = require('./member-access-log');
+const standardAdapter = require('../adapters/standard-adapter');
 
 // DR-050 — which synthetic revoke sources represent the Wix plan itself ending, vs a
 // seat/hardware-assignment change with the plan still active on Wix. Allow-list (not
@@ -676,6 +677,24 @@ class GrantRevokeLogic {
     switch (eventType) {
 
       case 'payment.failed': {
+        // A Wix plan pause (orderPaused). The paused plan's rows are turned off and kept
+        // (completeRevoke, PLAN_PAUSE_REASON) so the resume restores them; nothing is
+        // deleted. Kisi suspend is per user, not per door: the user is suspended only when
+        // the member has no other active plan. One still paying for something else keeps
+        // the door (rule 2) — 'plan_paused' tells the caller the user was left on.
+        const pauseState = await standardAdapter.planPauseState(memberId, tenantId, wixEvent.planId || null);
+        if (pauseState.otherActive > 0) {
+          log.info('revoke.payment_failed.other_plan_keeps_access', {
+            clientId: tenantId, memberId,
+            platformMemberId: wixEvent.platformMemberId,
+            planId: wixEvent.planId || null,
+            pausedSources: pauseState.pausable, otherActiveSources: pauseState.otherActive,
+            syntheticSource: wixEvent.syntheticSource || null,
+            stage: 'revoke', result: 'skipped',
+          });
+          await logMemberAccessEvent({ memberId, clientId: tenantId, eventType: 'plan_paused' });
+          return 'plan_paused';
+        }
         // A day-pass-only buyer has no hardware user to suspend (single-payment
         // orders don't pause, but Wix could still emit one). Status flip only.
         if (!hardwareUserId) {
@@ -688,7 +707,7 @@ class GrantRevokeLogic {
         }
         await hardwareAdapter.suspendAccess(
           hardwarePlatform, apiKey, hardwareUserId,
-          `Payment failed on ${new Date().toISOString()}`,
+          `Plan paused in Wix on ${new Date().toISOString()}`,
           { clientId: tenantId }
         );
         await logMemberAccessEvent({
