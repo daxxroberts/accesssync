@@ -22,6 +22,33 @@ const { getTraceId, setTraceContext, getActor } = require('../core/trace-context
 // so location reactivation restores exactly what the lapse turned off.
 const LOCATION_LAPSE_REASON = 'location_lapse';
 
+// member_access_sources.failure_reason on a row a Wix plan pause turned off
+// (orderPaused → payment.failed). Per plan: only the paused plan's rows carry it, so
+// the resume of THAT plan (orderResumed → payment.recovered) restores exactly them,
+// and a cancel of another plan never deletes the Kisi user of a member who is only
+// paused (finalizeRevoke refuses while one remains).
+const PLAN_PAUSE_REASON = 'plan_paused';
+
+// Which rows a pause / resume of one plan touches. $1 access_id, $2 client_id,
+// $3 source_plan_id (NULL = an event that named no plan: every plan of the person,
+// the pre-2026-12 whole-person behaviour). Day passes are never paused: they are a
+// time-boxed group link, not a seat, and run out on their own.
+const PLAN_MATCH_SQL =
+  `($3::text IS NULL OR (mas.source_type = 'plan' AND mas.source_plan_id = $3::text))`;
+const PAUSABLE_SQL =
+  `mas.status = 'active' AND mas.source_type <> 'day_pass' AND ${PLAN_MATCH_SQL}`;
+// A resume restores the plan's paused rows, and its rows a location lapse turned off
+// once that location is back on (the reactivation held them because the payment had
+// failed — see location-lapse.js reactivateLocationMembers). A row still under a live
+// lapse, or one that failed for any other reason (an exhausted grant), stays as it is.
+const RESTORABLE_SQL =
+  `mas.status = 'failed' AND mas.source_type <> 'day_pass' AND ${PLAN_MATCH_SQL}
+   AND (mas.failure_reason = '${PLAN_PAUSE_REASON}'
+        OR (mas.failure_reason = '${LOCATION_LAPSE_REASON}' AND EXISTS (
+              SELECT 1 FROM plan_mappings lpm
+                JOIN billing_subscriptions lbs ON lbs.location_id = lpm.location_id AND lbs.status = 'active'
+               WHERE lpm.id = mas.mapping_id)))`;
+
 class StandardAdapter {
 
   /**
@@ -831,6 +858,7 @@ class StandardAdapter {
          SET role_assignment_id = EXCLUDED.role_assignment_id,
              billing_id = COALESCE(EXCLUDED.billing_id, member_access_sources.billing_id),
              status = 'active',
+             failure_reason = NULL,
              provisioned_at = COALESCE(member_access_sources.provisioned_at, NOW()),
              effective_start = COALESCE(EXCLUDED.effective_start, member_access_sources.effective_start),
              valid_until = EXCLUDED.valid_until,
@@ -1204,14 +1232,68 @@ class StandardAdapter {
   }
 
   /**
+   * What a pause or resume of one plan would do for this member, read before the Kisi
+   * call so the hardware step runs first (as every revoke does) and the DB write after.
+   * One query.
+   *
+   *   pausable    — the plan's rows a pause would turn off
+   *   restorable  — the plan's rows a resume would turn back on (RESTORABLE_SQL)
+   *   otherActive — the member's OTHER active rows (another plan, a booking), never a day
+   *                 pass. Kisi suspend is per user, not per door, so while one of these is
+   *                 left the Kisi user stays on: a member still paying for something keeps
+   *                 the door (rule 2). 0 when the event names no plan.
+   *
+   * @param {string} memberId   member_access.id
+   * @param {string} tenantId
+   * @param {string|null} planId  source_plan_id the Wix order is for (null = every plan)
+   * @returns {Promise<{pausable:number, restorable:number, otherActive:number}>}
+   */
+  async planPauseState(memberId, tenantId, planId) {
+    const r = await db.query(
+      `SELECT COUNT(*) FILTER (WHERE ${PAUSABLE_SQL})   AS pausable,
+              COUNT(*) FILTER (WHERE ${RESTORABLE_SQL}) AS restorable,
+              COUNT(*) FILTER (WHERE mas.status = 'active' AND mas.source_type <> 'day_pass'
+                                 AND NOT ${PLAN_MATCH_SQL}) AS other_active
+         FROM member_access_sources mas
+        WHERE mas.access_id = $1 AND mas.client_id = $2`,
+      [memberId, tenantId, planId || null]
+    );
+    const row = (r && r.rows && r.rows[0]) || {};
+    return {
+      pausable:    parseInt(row.pausable, 10)     || 0,
+      restorable:  parseInt(row.restorable, 10)   || 0,
+      otherActive: parseInt(row.other_active, 10) || 0,
+    };
+  }
+
+  /**
+   * True when the member has a row a Wix plan pause turned off. A grant that lands
+   * while one exists (another plan bought, or the paused plan paying again in Wix) has
+   * to turn the Kisi user back on, because the pause suspended the whole user.
+   */
+  async hasPausedSources(memberId, tenantId) {
+    const r = await db.query(
+      `SELECT 1 FROM member_access_sources
+        WHERE access_id = $1 AND client_id = $2 AND status = 'failed' AND failure_reason = $3
+        LIMIT 1`,
+      [memberId, tenantId, PLAN_PAUSE_REASON]
+    );
+    return !!(r && r.rows && r.rows.length);
+  }
+
+  /**
    * Records a successful revoke — cleans up member_access_sources and sets member_access status.
    * Core Engine determines targetStatus from eventType; this layer never handles event type strings (DR-023).
    *
    * S-11/DR-046: member_access.status enum is 4 values (active/inactive/in_flight/pending_identity).
    * Caller's targetStatus values are translated:
    *   'inactive'   — plan.cancelled, booking.cancelled. Clears source rows. Access → 'inactive'.
-   *   'active'     — payment.recovered (re-enable). Source rows preserved. Access → recomputed from sources.
-   *   'disabled'   — payment.failed path. Source rows preserved (fast recovery). Access → 'inactive'.
+   *   'active'     — payment.recovered (re-enable). The plan's paused rows (options.sourcePlanId)
+   *                  flip back to active. Access → recomputed from sources.
+   *   'disabled'   — payment.failed path (Kisi user suspended). The plan's active rows flip to
+   *   'plan_paused'  'failed' / PLAN_PAUSE_REASON, kept for the resume. 'plan_paused' is the same
+   *                  write when the member keeps another active plan (Kisi user left on).
+   *                  Access → recomputed from sources.
    *                  The "disabled" semantic lives in source-row state + member_access_log.
    *   'deleted'    — member.deleted. Clears all source rows. Access → 'inactive'.
    *                  The "deleted" semantic lives in member_master soft-delete (DR-044) + log.
@@ -1241,7 +1323,7 @@ class StandardAdapter {
   async completeRevoke(memberId, tenantId, targetStatus, options = {}) {
     const clearSources = targetStatus === 'revoked' ||
                          targetStatus === 'deleted'  || targetStatus === 'cancelled';
-    const isSuspend    = targetStatus === 'disabled';
+    const isSuspend    = targetStatus === 'disabled' || targetStatus === 'plan_paused';
     const isReactivate = targetStatus === 'active';
     const dbClient     = await db.getClient();
 
@@ -1268,25 +1350,26 @@ class StandardAdapter {
           );
         }
       } else if (isSuspend) {
-        // S-11: payment.failed suspends Kisi but preserves source rows for fast recovery.
-        // Flip active sources to 'failed' so the rollup sees no active source → access='inactive'.
-        // payment.recovered ('active' targetStatus) flips them back.
+        // A Wix plan pause (payment.failed). Only the paused plan's rows are turned off
+        // (options.sourcePlanId; none named = every plan, the old whole-person behaviour).
+        // Rows are kept, marked PLAN_PAUSE_REASON, so the resume of that plan restores
+        // exactly them. The rollup then says 'inactive' only if nothing else is active.
         await dbClient.query(
-          `UPDATE member_access_sources
-           SET status = 'failed', updated_at = NOW()
-           WHERE access_id = $1 AND status = 'active'`,
-          [memberId]
+          `UPDATE member_access_sources mas
+           SET status = 'failed', failure_reason = '${PLAN_PAUSE_REASON}', updated_at = NOW()
+           WHERE mas.access_id = $1 AND mas.client_id = $2 AND ${PAUSABLE_SQL}`,
+          [memberId, tenantId, options.sourcePlanId || null]
         );
       } else if (isReactivate) {
-        // S-11: payment.recovered re-enables. Flip 'failed' (suspended) sources back to 'active'.
-        // Sources that were already 'cancelled' or 'revoked' stay that way.
-        // failure_reason is cleared so a restored row can't carry a stale location-lapse
-        // reason into a later payment suspend (restoreMemberLocationSources keys on it).
+        // A Wix plan resume (payment.recovered): that plan's paused rows come back (see
+        // RESTORABLE_SQL). 'cancelled' / 'revoked' rows and rows failed for any other
+        // reason stay as they are. failure_reason is cleared so a restored row can't carry
+        // a stale reason into a later lapse or pause.
         await dbClient.query(
-          `UPDATE member_access_sources
+          `UPDATE member_access_sources mas
            SET status = 'active', failure_reason = NULL, updated_at = NOW()
-           WHERE access_id = $1 AND status = 'failed'`,
-          [memberId]
+           WHERE mas.access_id = $1 AND mas.client_id = $2 AND ${RESTORABLE_SQL}`,
+          [memberId, tenantId, options.sourcePlanId || null]
         );
       }
 
@@ -1374,11 +1457,14 @@ class StandardAdapter {
     // (other sources survived the revoke) or somehow ended elsewhere, do not finalize.
     const accessRow = await db.query(
       `SELECT ma.status, ma.hardware_user_id, ma.member_master_id, mm.source_tag,
-              mm.email, mm.platform_member_id
+              mm.email, mm.platform_member_id,
+              EXISTS (SELECT 1 FROM member_access_sources pmas
+                       WHERE pmas.access_id = ma.id AND pmas.status = 'failed'
+                         AND pmas.failure_reason = $3) AS plan_paused_left
        FROM member_access ma
        JOIN member_master mm ON mm.id = ma.member_master_id
        WHERE ma.id = $1 AND ma.client_id = $2`,
-      [memberId, tenantId]
+      [memberId, tenantId, PLAN_PAUSE_REASON]
     );
 
     if (accessRow.rows.length === 0) {
@@ -1400,6 +1486,15 @@ class StandardAdapter {
         memberId, tenantId, currentStatus: status,
       });
       return { finalized: false, reason: 'access_still_active' };
+    }
+
+    // A member whose OTHER plan is paused in Wix (rows kept as PLAN_PAUSE_REASON) is not
+    // gone: Wix will resume or end that plan. Deleting the Kisi user now would make the
+    // resume re-enable a user that no longer exists. Kept as is; the caller suspends the
+    // user instead (queue-worker), and the paused plan's own end removes everything.
+    if (accessRow.rows[0].plan_paused_left === true) {
+      log.info('adapter.finalize_revoke.kept_plan_paused', { memberId, tenantId });
+      return { finalized: false, reason: 'plan_paused_remaining' };
     }
 
     if (source_tag !== 'accesssync') {
@@ -2239,3 +2334,4 @@ class StandardAdapter {
 
 module.exports = new StandardAdapter();
 module.exports.LOCATION_LAPSE_REASON = LOCATION_LAPSE_REASON;
+module.exports.PLAN_PAUSE_REASON = PLAN_PAUSE_REASON;

@@ -110,6 +110,10 @@ function doorRepairArmed()        { return process.env.RECONCILE_DOOR_REPAIR !==
 function doorRemovalArmed()       { return process.env.RECONCILE_DOOR_REMOVAL !== 'off'; }
 function wixAbsenceRemovalArmed() { return process.env.RECONCILE_WIX_ABSENCE_REMOVAL !== 'off'; }
 function finishRemovalArmed()     { return process.env.RECONCILE_FINISH_REMOVAL !== 'off'; }
+// Resume repair: a member PAYING again in Wix for a plan whose door AccessSync still holds
+// paused (the plan's orderResumed webhook never arrived) gets the resume it missed. A restore,
+// not a removal, so auto_revoke_mode does not gate it — same as door repair.
+function resumeRepairArmed()      { return process.env.RECONCILE_RESUME_REPAIR !== 'off'; }
 
 // The removals Phase 3b/3c arms out of the batch — judged a second time with observationOnly false.
 function isArmedRemoval(p) {
@@ -1486,6 +1490,23 @@ class NightlyReconciliation {
           } catch (err) {
             log.error('reconciliation.source_promotion_failed', {
               clientId: client.id, platformMemberId: memberId, planId: plan.planId,
+            }, err);
+          }
+        }
+
+        // ── (a2) Resume repair: Wix says PAYING for this plan, but the buyer's door (or a seat
+        //    on their Couples / Family plan) is still paused from an orderPaused whose
+        //    orderResumed never reached us. Queue the resume the webhook would have: the worker
+        //    turns the Kisi user back on and its cascade brings the seats back. Wix paying is the
+        //    truth (rule 1), so this never waits on a strike clock. A failed read skips it; the
+        //    next sweep tries again.
+        if (resumeRepairArmed()) {
+          try {
+            await this._queueMissedResume(client.id, siteId, memberId, plan.planId);
+          } catch (err) {
+            log.error('reconciliation.resume_repair_failed', {
+              clientId: client.id, platformMemberId: memberId, planId: plan.planId,
+              traceId: this._sweepTraceId,
             }, err);
           }
         }
@@ -3086,6 +3107,51 @@ class NightlyReconciliation {
    * @param {Object} p  a proposal from _syncClient's revokeProposals
    * @returns {Promise<boolean>} true when the job reached the queue
    */
+  /**
+   * Resume repair (Pass 1 step a2). If the Wix-paying member — or a seat on their plan — still
+   * has a door row a plan pause turned off ('failed' / plan_paused), queue one synthetic
+   * payment.recovered for the member and plan. Returns true when queued.
+   */
+  async _queueMissedResume(clientId, siteId, platformMemberId, planId) {
+    const paused = await db.query(
+      `SELECT 1
+         FROM member_access_sources mas
+         JOIN member_access ma ON ma.id = mas.access_id
+         JOIN member_master mm ON mm.id = ma.member_master_id
+         LEFT JOIN member_master hm ON hm.id = ma.sub_master_id
+        WHERE ma.client_id = $1
+          AND mas.client_id = $1
+          AND mas.source_plan_id = $3
+          AND mas.status = 'failed'
+          AND mas.failure_reason = $4
+          AND ma.status NOT IN ('deleted', 'removing')
+          AND (mm.platform_member_id = $2 OR hm.platform_member_id = $2)
+        LIMIT 1`,
+      [clientId, platformMemberId, planId, standardAdapter.PLAN_PAUSE_REASON]
+    );
+    if (!paused || !paused.rows || paused.rows.length === 0) return false;
+
+    const recoEventId = `recon-resume-${clientId}-${platformMemberId}-${planId}-${Date.now()}`;
+    const standardEvent = {
+      eventType:        'payment.recovered',
+      sourcePlatform:   'wix',
+      platformMemberId,
+      planId,
+      wixSiteId:        siteId,
+      synthetic:        true,
+      syntheticSource:  'reconciliation.resume_repair',
+      traceId:          this._sweepTraceId || crypto.randomUUID(),
+      eventId:          recoEventId,
+    };
+    const jobId = `grant-resume-repair-${clientId}-${platformMemberId}-${planId}-${Date.now()}`;
+    await eventQueue.add('grant', { tenantId: clientId, standardEvent }, { jobId });
+    log.info('reconciliation.resume_repair_queued', {
+      clientId, platformMemberId, planId, jobId, eventId: recoEventId,
+      traceId: this._sweepTraceId, stage: 'reconcile', result: 'success',
+    });
+    return true;
+  }
+
   async _enqueueApprovedRevoke(clientId, p, { armed = false } = {}) {
     // Phase 3b / 3c: the armed ENDED sources get through (isArmedRemoval — its kill switch read
     // again here); every other call is still refused while the sweep is observation-only.

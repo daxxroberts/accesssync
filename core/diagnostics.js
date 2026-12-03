@@ -96,7 +96,11 @@ async function diagnoseMember(memberId) {
   );
   const sources = sourcesResult.rows;
   for (const src of sources) {
-    if (src.source_status === 'failed') {
+    if (src.source_status === 'failed' && src.failure_reason === 'plan_paused') {
+      // A Wix plan pause, not a fault: the door is locked on purpose until Wix resumes the plan.
+      if (verdict === 'healthy') verdict = 'degraded';
+      findings.push({ level: 'warn', code: 'PLAN_PAUSED', message: `Plan "${src.plan_name || src.source_plan_id}" is paused in Wix, so its door access is locked. It comes back on its own when the plan is resumed.` });
+    } else if (src.source_status === 'failed') {
       verdict = 'failed';
       findings.push({ level: 'error', code: 'STATUS_FAILED', message: `Door assignment for "${src.plan_name || src.source_plan_id}" failed${src.failure_reason ? ': ' + src.failure_reason : ''} — grant exhausted retries or was never completed.` });
     }

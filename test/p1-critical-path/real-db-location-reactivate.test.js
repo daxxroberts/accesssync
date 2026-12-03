@@ -289,7 +289,7 @@ describe('[P1] real DB — reactivation restores only what the lapse turned off'
     expect(kisi.canOpen(paying.hardware_user_id, FRONT)).toBe(true);
     expect(kisi.canOpen(paused.hardware_user_id, FRONT)).toBe(false);
     expect(kisi.adapter.enableAccess).not.toHaveBeenCalledWith('kisi', 'test-kisi-key', paused.hardware_user_id, expect.anything());
-    expect(await sources('eli')).toEqual([{ source_plan_id: MONTHLY, status: 'failed', failure_reason: null }]);
+    expect(await sources('eli')).toEqual([{ source_plan_id: MONTHLY, status: 'failed', failure_reason: 'plan_paused' }]);
     expect((await access('eli')).status).toBe('inactive');
   });
 

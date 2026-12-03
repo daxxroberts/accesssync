@@ -130,35 +130,20 @@ async function _cascadeHolderLapse(tenantId, standardEvent, logger, holderJobId)
     return 0;
   }
 
-  const seats = await db.query(
-    `SELECT sub.id              AS sub_access_id,
-            sub_mm.platform_member_id,
-            sub.status          AS sub_status,
-            sub.hardware_user_id,
-            mas.status          AS source_status
-       FROM member_master holder_mm
-       JOIN member_access sub          ON sub.sub_master_id = holder_mm.id
-                                      AND sub.client_id     = holder_mm.client_id
-       JOIN member_master sub_mm       ON sub_mm.id = sub.member_master_id
-       JOIN member_access_sources mas  ON mas.access_id      = sub.id
-                                      AND mas.source_plan_id = $3
-                                      AND mas.status NOT IN ('cancelled', 'revoked')
-      WHERE holder_mm.client_id          = $1
-        AND holder_mm.source_platform    = $2
-        AND holder_mm.platform_member_id = $4
-        AND sub.status NOT IN ('deleted', 'removing')`,
-    [tenantId, standardEvent.sourcePlatform || 'wix', planId, platformMemberId]
-  );
+  const seats = await _findHolderSeats(tenantId, standardEvent);
 
   let queued = 0;
-  for (const seat of seats.rows) {
+  for (const seat of seats) {
     const common = {
       clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
       subAccessId: seat.sub_access_id, subPlatformMemberId: seat.platform_member_id,
     };
     // Only a seat that actually holds a door is revoked here. A seat still pending (no hardware
     // yet) has nothing to take back; it is logged so the Member Hub / sweep can deal with it.
-    if (seat.sub_status !== 'active' || seat.source_status !== 'active' || !seat.hardware_user_id) {
+    // A seat paused with its holder's plan (Wix orderPaused) still holds the door role on a
+    // suspended Kisi user: when the plan then ends, it is revoked like an active one.
+    const pausedSeat = seat.source_status === 'failed' && seat.source_failure_reason === standardAdapter.PLAN_PAUSE_REASON;
+    if ((!pausedSeat && (seat.sub_status !== 'active' || seat.source_status !== 'active')) || !seat.hardware_user_id) {
       logger.warn('queue.revoke.holder_lapse.seat_skipped', {
         ...common, subStatus: seat.sub_status, sourceStatus: seat.source_status,
         hasHardwareUser: !!seat.hardware_user_id, stage: 'revoke', result: 'skipped',
@@ -197,6 +182,148 @@ async function _cascadeHolderLapse(tenantId, standardEvent, logger, holderJobId)
     }
   }
   return queued;
+}
+
+/**
+ * The seats (sub-members) on a holder's plan: member_access.sub_master_id → the holder's
+ * member_master, with a source row on the same source_plan_id that is not cancelled or
+ * revoked. One lookup shared by the plan-end cascade above and the pause / resume cascade
+ * below, so "who is on this Couples or Family plan" has one answer.
+ */
+async function _findHolderSeats(tenantId, standardEvent) {
+  const { planId, platformMemberId } = standardEvent || {};
+  const seats = await db.query(
+    `SELECT sub.id              AS sub_access_id,
+            sub_mm.platform_member_id,
+            sub.status          AS sub_status,
+            sub.hardware_user_id,
+            mas.status          AS source_status,
+            mas.failure_reason  AS source_failure_reason
+       FROM member_master holder_mm
+       JOIN member_access sub          ON sub.sub_master_id = holder_mm.id
+                                      AND sub.client_id     = holder_mm.client_id
+       JOIN member_master sub_mm       ON sub_mm.id = sub.member_master_id
+       JOIN member_access_sources mas  ON mas.access_id      = sub.id
+                                      AND mas.source_plan_id = $3
+                                      AND mas.status NOT IN ('cancelled', 'revoked')
+      WHERE holder_mm.client_id          = $1
+        AND holder_mm.source_platform    = $2
+        AND holder_mm.platform_member_id = $4
+        AND sub.status NOT IN ('deleted', 'removing')`,
+    [tenantId, standardEvent.sourcePlatform || 'wix', planId, platformMemberId]
+  );
+  return (seats && seats.rows) || [];
+}
+
+// ── Holder pause / resume seat cascade ────────────────────────────────────────────────────
+// A Wix plan pause (orderPaused → payment.failed) locks the door for the buyer AND everyone on
+// their Couples / Family plan; the resume (orderResumed → payment.recovered) lets them all back
+// in. Nobody is deleted: each seat gets the same per-plan pause or resume the buyer gets, as
+// its own job (synthetic, so no member email — Wix and the gym talk to the buyer). Job ids are
+// deterministic per (seat, plan, holder webhook) so a retried holder job never queues a seat
+// twice. A seat with no Kisi user yet has nothing to lock and is skipped. HOLDER_PAUSE_CASCADE=off
+// is the kill switch.
+const HOLDER_PAUSE_CASCADE_SOURCE  = 'holder_pause.cascade';
+const HOLDER_RESUME_CASCADE_SOURCE = 'holder_resume.cascade';
+
+async function _cascadeHolderPauseResume(tenantId, standardEvent, logger, holderJobId) {
+  const { eventType, planId, platformMemberId } = standardEvent || {};
+  const isPause  = eventType === 'payment.failed';
+  const isResume = eventType === 'payment.recovered';
+  if ((!isPause && !isResume) || !planId || !platformMemberId) return 0;
+  // A seat's own synthetic job never cascades again. The sweep's resume backstop is a holder
+  // event (it names the holder) and does cascade, so a missed resume brings the seats back too.
+  if (standardEvent.syntheticSource === HOLDER_PAUSE_CASCADE_SOURCE
+      || standardEvent.syntheticSource === HOLDER_RESUME_CASCADE_SOURCE) return 0;
+
+  const eventId = standardEvent.eventId || holderJobId;
+  const what = isPause ? 'pause' : 'resume';
+  // Literal names, so the event registry check (DR-054) can see every one of them.
+  const EV = isPause
+    ? { disabled: 'queue.pause.holder_cascade_disabled',  skipped: 'queue.pause.holder_cascade_seat_skipped',
+        queued:   'queue.pause.holder_cascade_queued',    failed:  'queue.pause.holder_cascade_failed' }
+    : { disabled: 'queue.resume.holder_cascade_disabled', skipped: 'queue.resume.holder_cascade_seat_skipped',
+        queued:   'queue.resume.holder_cascade_queued',   failed:  'queue.resume.holder_cascade_failed' };
+  if (process.env.HOLDER_PAUSE_CASCADE === 'off') {
+    logger.info(EV.disabled, {
+      clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
+      stage: 'cascade', result: 'skipped',
+    });
+    return 0;
+  }
+
+  const seats = await _findHolderSeats(tenantId, standardEvent);
+  let queued = 0;
+  for (const seat of seats) {
+    const common = {
+      clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
+      subAccessId: seat.sub_access_id, subPlatformMemberId: seat.platform_member_id,
+    };
+    const eligible = isPause
+      ? seat.source_status === 'active'
+      : seat.source_status === 'failed' && seat.source_failure_reason === standardAdapter.PLAN_PAUSE_REASON;
+    if (!eligible || !seat.hardware_user_id) {
+      // Pause: not active (pending, already paused). Resume: not paused by a plan pause.
+      // Either way nothing for this seat to lock or unlock. Info: routine, not a fault.
+      logger.info(EV.skipped, {
+        ...common, subStatus: seat.sub_status, sourceStatus: seat.source_status,
+        hasHardwareUser: !!seat.hardware_user_id, stage: 'cascade', result: 'skipped',
+      });
+      continue;
+    }
+    const seatTraceId = mintTraceId();
+    const jobId = `${what}-holder-${seat.sub_access_id}-${planId}-${eventId}`;
+    try {
+      registerTrace(seatTraceId, {
+        entryPoint: 'queue', clientId: tenantId, memberId: seat.sub_access_id,
+        actorType: 'system', actorId: 'queue-worker',
+      });
+      await eventQueue.add(isPause ? 'revoke' : 'grant', {
+        tenantId,
+        standardEvent: {
+          eventType,
+          platformMemberId: seat.platform_member_id,
+          sourcePlatform:   standardEvent.sourcePlatform || 'wix',
+          planId,
+          synthetic:        true,
+          syntheticSource:  isPause ? HOLDER_PAUSE_CASCADE_SOURCE : HOLDER_RESUME_CASCADE_SOURCE,
+          holderPlatformMemberId: platformMemberId,
+          holderEventId:    eventId,
+          traceId:          seatTraceId,
+          eventId:          jobId,
+        },
+      }, { jobId });
+      queued++;
+      logger.info(EV.queued, {
+        ...common, jobId, seatTraceId, stage: 'cascade', result: 'success',
+      });
+    } catch (err) {
+      // One seat failing never stops the rest; the row is visible in diagnostic_log.
+      logger.error(EV.failed, { ...common, jobId, stage: 'cascade', result: 'failed' }, err);
+    }
+  }
+  return queued;
+}
+
+/**
+ * A plan pause suspends the member's whole Kisi user (suspend is per user, not per door).
+ * A grant that lands while a paused row exists — another plan bought, or the paused plan
+ * paying again in Wix (its order back to ACTIVE + PAID) — gives them an active plan, so the
+ * user has to be turned back on or the new grant opens nothing. Runs BEFORE completeGrant:
+ * the grant's own write clears the paused marker on that plan's row, so a retry after a
+ * failed enable must still see it. enableAccess is idempotent.
+ */
+async function _enableIfPausedBeforeGrant({ tenantId, memberId, hardwareUserId, hardwarePlatform, apiKey,
+                                            assignments, standardEvent, eventId, logger }) {
+  if (!hardwareUserId || !apiKey || !assignments || assignments.length === 0) return false;
+  if (!(await standardAdapter.hasPausedSources(memberId, tenantId))) return false;
+  await hardwareAdapter.enableAccess(hardwarePlatform, apiKey, hardwareUserId, { clientId: tenantId });
+  logger.info('queue.grant.reenabled_paused_user', {
+    clientId: tenantId, memberId, eventId, hardwareUserId,
+    platformMemberId: standardEvent.platformMemberId, planId: standardEvent.planId || null,
+    stage: 'grant', result: 'success',
+  });
+  return true;
 }
 
 /**
@@ -548,6 +675,10 @@ async function _processJobBody(job, traceId, token) {
 
       // payment.recovered: user is suspended — re-enable only (no new role assignments)
       if (standardEvent.eventType === 'payment.recovered') {
+        // The holder's seats on this plan come back with them (see _cascadeHolderPauseResume).
+        lastStep = 'grant.recovered.holder_resume_cascade';
+        await _cascadeHolderPauseResume(tenantId, standardEvent, logger, job.id);
+
         lastStep = 'grant.recovered.resolve_lock';
         const lockResult = await standardAdapter.resolveAndLock(tenantId, standardEvent, null, null);
         if (!lockResult) {
@@ -560,9 +691,22 @@ async function _processJobBody(job, traceId, token) {
         }
         const { memberId: resolvedMemberId, hardwareUserId, hardwarePlatform } = lockResult;
         memberId = resolvedMemberId;
+        // Turn the Kisi user back on only when the resume leaves them something active: the
+        // plan's paused rows, or another plan still running. Nothing to restore (a repeat of the
+        // same resume, or a location that is still switched off) leaves the user as it is.
+        lastStep = 'grant.recovered.pause_state';
+        const resumeState = await standardAdapter.planPauseState(memberId, tenantId, standardEvent.planId || null);
+        const hasAccessAfter = resumeState.restorable > 0 || resumeState.otherActive > 0;
         lastStep = 'grant.recovered.enable_access';
         const apiKey = await getClientApiKey(tenantId);
-        if (hardwareUserId) {
+        if (!hasAccessAfter) {
+          logger.info('queue.grant.recovered.nothing_to_restore', {
+            clientId, memberId, eventId,
+            platformMemberId: standardEvent.platformMemberId,
+            planId: standardEvent.planId || null,
+            stage: 'grant', result: 'skipped',
+          });
+        } else if (hardwareUserId) {
           await hardwareAdapter.enableAccess(hardwarePlatform, apiKey, hardwareUserId, { clientId: tenantId });
         } else {
           // Day-pass-only member (OB-98): no hardware user to re-enable — status flip only.
@@ -573,12 +717,12 @@ async function _processJobBody(job, traceId, token) {
           });
         }
         lastStep = 'grant.recovered.complete_revoke';
-        await standardAdapter.completeRevoke(memberId, tenantId, 'active');
+        await standardAdapter.completeRevoke(memberId, tenantId, 'active', { sourcePlanId: standardEvent.planId || null });
         // OB-162: enrich trace_context on payment.recovered path (no mapping context available)
         setTraceContext(traceId, { clientId, memberId });
         // DR-052 — M5 access-restored email. No PII-deletion race on this path
         // (finalizeRevoke never runs for a recovery), so fire-and-forget is safe.
-        memberMailer.maybeSendAccessRestoredEmail({
+        if (hasAccessAfter) memberMailer.maybeSendAccessRestoredEmail({
           clientId: tenantId, accessId: memberId, standardEvent, eventKey: eventId || job.id,
           hardwarePlatform, // from lockResult above — names the right app in the email, not a hardcoded "Kisi"
         }).catch(() => {});
@@ -648,6 +792,13 @@ async function _processJobBody(job, traceId, token) {
         });
         if (startedGrant === null) return; // recreate parked as pending_identity
         const startedAssignments = startedGrant.assignments;
+
+        lastStep = 'grant.started.resume_paused_user';
+        await _enableIfPausedBeforeGrant({
+          tenantId, memberId, hardwareUserId: startedGrant.hardwareUserId,
+          hardwarePlatform: mappings[0].hardwarePlatform, apiKey: startedApiKey,
+          assignments: startedAssignments, standardEvent, eventId, logger,
+        });
 
         lastStep = 'grant.started.complete_grant';
         const startedBilling = extractBillingSnapshot(standardEvent.rawPayload);
@@ -913,6 +1064,12 @@ async function _processJobBody(job, traceId, token) {
         stage: 'grant', result: 'success',
       });
 
+      lastStep = 'grant.resume_paused_user';
+      await _enableIfPausedBeforeGrant({
+        tenantId, memberId, hardwareUserId, hardwarePlatform: mappings[0].hardwarePlatform, apiKey,
+        assignments, standardEvent, eventId, logger,
+      });
+
       // Step 6: Record success — writes all assignments to member_role_assignments
       lastStep = 'grant.complete_grant';
       const billingSnapshot = extractBillingSnapshot(standardEvent.rawPayload);
@@ -944,6 +1101,9 @@ async function _processJobBody(job, traceId, token) {
       // with no active access row of their own (DR-051 self-release) returns at Step 1.
       lastStep = 'revoke.holder_lapse_cascade';
       await _cascadeHolderLapse(tenantId, standardEvent, logger, job.id);
+      // A holder's plan paused in Wix locks their seats too (see _cascadeHolderPauseResume).
+      lastStep = 'revoke.holder_pause_cascade';
+      await _cascadeHolderPauseResume(tenantId, standardEvent, logger, job.id);
 
       // Step 1: Resolve identity + acquire lock (reads hardwarePlatform from existing row).
       // Revoke is per-member (all access rows), not per-plan — planMappingId=null.
@@ -1013,7 +1173,12 @@ async function _processJobBody(job, traceId, token) {
 
       // Step 3: Record success
       lastStep = 'revoke.complete_revoke';
-      await standardAdapter.completeRevoke(memberId, tenantId, targetStatus);
+      if (targetStatus === 'disabled' || targetStatus === 'plan_paused') {
+        // A plan pause turns off only the paused plan's rows (null planId = every plan).
+        await standardAdapter.completeRevoke(memberId, tenantId, targetStatus, { sourcePlanId: standardEvent.planId || null });
+      } else {
+        await standardAdapter.completeRevoke(memberId, tenantId, targetStatus);
+      }
       logger.info('queue.revoke.complete', {
         clientId, memberId, eventId,
         platformMemberId: standardEvent.platformMemberId,
@@ -1057,6 +1222,7 @@ async function _processJobBody(job, traceId, token) {
       // without throwing. Other Kisi errors throw so BullMQ can retry.
       if (targetStatus === 'inactive' || targetStatus === 'deleted') {
         lastStep = 'revoke.finalize';
+        let pausedRemaining = null; // the API key, when finalize kept the account for a paused plan
         try {
           const finalizeApiKey = await getClientApiKey(tenantId);
           if (finalizeApiKey) {
@@ -1071,6 +1237,7 @@ async function _processJobBody(job, traceId, token) {
               durationMs: Date.now() - jobStart,
               stage: 'revoke', result: finalizeResult.finalized ? 'success' : 'skipped',
             });
+            pausedRemaining = finalizeResult.reason === 'plan_paused_remaining' ? finalizeApiKey : null;
           } else {
             logger.warn('queue.revoke.finalize_skipped_no_api_key', {
               clientId, memberId, eventId,
@@ -1100,6 +1267,22 @@ async function _processJobBody(job, traceId, token) {
             stage: 'revoke', result: 'failed',
           }, finalizeErr);
           throw finalizeErr;
+        }
+        // This plan ended while another plan of theirs is paused in Wix: finalize kept the
+        // account for that plan's resume, but nothing active is left, so the door locks now
+        // (the pause had left the user on because this plan was still active). Outside the
+        // finalize try: a Kisi error here is an ordinary retry, not a cleanup failure.
+        if (pausedRemaining && hardwareUserId) {
+          lastStep = 'revoke.suspend_paused_remaining';
+          await hardwareAdapter.suspendAccess(
+            hardwarePlatform, pausedRemaining, hardwareUserId,
+            `Plan paused in Wix on ${new Date().toISOString()}`,
+            { clientId: tenantId }
+          );
+          logger.info('queue.revoke.suspended_paused_remaining', {
+            clientId, memberId, eventId, hardwareUserId,
+            stage: 'revoke', result: 'success',
+          });
         }
       }
 
@@ -1313,4 +1496,5 @@ module.exports = {
   startWorker, processJob, _processJobBody, _runDayPassGrant, _unitsBought, _resolveStoreMappings,
   withMemberLock, memberLockKey, _setMemberLockClient,
   _cascadeHolderLapse, HOLDER_LAPSE_CASCADE_SOURCE,
+  _cascadeHolderPauseResume, HOLDER_PAUSE_CASCADE_SOURCE, HOLDER_RESUME_CASCADE_SOURCE,
 };
