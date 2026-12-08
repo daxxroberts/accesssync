@@ -21,6 +21,7 @@ jest.mock('../../adapters/standard-adapter',   () => ({
   resolveAndLock: jest.fn(), resolveIdentity: jest.fn(), completeGrant: jest.fn(),
   completeRevoke: jest.fn(), releaseLock: jest.fn(), parkPendingStart: jest.fn(),
   markSubMemberRemoving: jest.fn(), finalizeRevoke: jest.fn(),
+  findOtherActiveOrderForPlan: jest.fn(),
 }));
 jest.mock('../../adapters/hardware-adapter',   () => ({ assignRole: jest.fn(), enableAccess: jest.fn() }));
 jest.mock('../../core/grant-revoke',           () => ({ processGrant: jest.fn(), processRevoke: jest.fn() }));
@@ -87,6 +88,7 @@ beforeEach(() => {
   delete process.env.HOLDER_LAPSE_CASCADE;
   seatsAre([]);
   standardAdapter.markSubMemberRemoving.mockResolvedValue(undefined);
+  standardAdapter.findOtherActiveOrderForPlan.mockResolvedValue(null);   // no re-buy: the cancelled order is the only one
   eventQueue.add.mockResolvedValue({ id: 'queued' });
   // The holder's own revoke: identity found, hardware revoke → 'inactive', finalize ok.
   standardAdapter.resolveAndLock.mockResolvedValue({ memberId: 'holder-access', hardwareUserId: '99561846', hardwarePlatform: 'kisi', roleAssignmentIds: ['98601860'] });
@@ -194,5 +196,28 @@ describe('[P1] holder-lapse seat cascade', () => {
     expect(sql).toMatch(/holder_mm\.client_id\s*=\s*\$1/);
     expect(sql).toMatch(/mas\.source_plan_id = \$3/);
     expect(params).toEqual([TENANT, 'wix', PLAN, HOLDER]);
+  });
+
+  // Re-buy guard (2026-11-05 Couples lockout): the holder re-bought this plan, then Wix cancelled
+  // the OLD order. The plan is still paid, so its seats must stay.
+  test('the holder re-bought the plan: the old order\'s cancel queues no seat revokes', async () => {
+    seatsAre([seat(1), seat(2)]);
+    standardAdapter.findOtherActiveOrderForPlan.mockResolvedValue({ billingId: 'bill-new', wixOrderId: 'e1536a5a' });
+
+    await processJob(holderJob({ wixOrderId: 'ccffa1d5' }));
+
+    expect(eventQueue.add).not.toHaveBeenCalled();
+    expect(standardAdapter.markSubMemberRemoving).not.toHaveBeenCalled();
+    expect(standardAdapter.findOtherActiveOrderForPlan).toHaveBeenCalledWith(
+      { tenantId: TENANT, platformMemberId: HOLDER, sourcePlatform: 'wix' }, PLAN, 'ccffa1d5');
+    expect(log.info).toHaveBeenCalledWith('queue.revoke.holder_lapse.other_order_keeps_seats',
+      expect.objectContaining({ cancelledOrderId: 'ccffa1d5', liveOrderId: 'e1536a5a', planId: PLAN }));
+  });
+
+  test('a cancel with no order id skips the re-buy check and cascades as before', async () => {
+    seatsAre([seat(1)]);
+    await processJob(holderJob({ wixOrderId: undefined }));
+    expect(standardAdapter.findOtherActiveOrderForPlan).not.toHaveBeenCalled();
+    expect(eventQueue.add).toHaveBeenCalledTimes(1);
   });
 });

@@ -664,6 +664,33 @@ class GrantRevokeLogic {
     return null;
   }
 
+  /**
+   * DR-050 — billing honest on a real cancellation: flip these bill rows to 'cancelled'.
+   * Shared by the normal plan cancel and the re-buy guard so both write bills the same way.
+   * Callers decide which rows; this only skips rows already cancelled.
+   * @returns {Promise<string[]>} ids actually flipped
+   */
+  async _cancelBillingRows(billingIds, tenantId, memberId, planId, wixEvent) {
+    if (!billingIds || billingIds.length === 0) return [];
+    const updateResult = await db.query(
+      `UPDATE member_billing
+       SET status = 'cancelled', updated_at = NOW()
+       WHERE id = ANY($1) AND client_id = $2 AND status <> 'cancelled'
+       RETURNING id`,
+      [billingIds, tenantId]
+    );
+    const ids = updateResult.rows.map(r => r.id);
+    if (ids.length > 0) {
+      log.info('revoke.billing_cancelled', {
+        clientId: tenantId, memberId, planId,
+        billingIds: ids,
+        syntheticSource: (wixEvent && wixEvent.syntheticSource) || null,
+        stage: 'revoke', result: 'success',
+      });
+    }
+    return ids;
+  }
+
   async processRevoke(tenantId, memberId, hardwareUserId, roleAssignmentIds, hardwarePlatform, eventType, wixEvent) {
     log.info('revoke.start', {
       clientId: tenantId, memberId, eventType,
@@ -739,6 +766,47 @@ class GrantRevokeLogic {
             });
           }
           return 'inactive';
+        }
+
+        // Re-buy guard (2026-11-05 Couples, 2026-11-10 First Responder, 2026-12-07 Individual
+        // lockouts). Door rows and bills are matched by PLAN below, so when a member re-bought
+        // a plan they still held and Wix later cancelled the OLD order, the old order's cancel
+        // took the new order's door and marked the new bill cancelled. A real Wix cancel names
+        // its order: if the person still pays for this plan on another order, cancel only the
+        // bills of the cancelled order, move its door rows onto the live order and leave Kisi
+        // alone. Rule 1 — Wix paying is the source of truth. A sweep cancel (synthetic, no
+        // order id) is unchanged: the sweep only sends one after both Wix reads show the
+        // plan ended. The order id is stable across renewals, so this holds any cycle in.
+        const cancelledOrderId = wixEvent.wixOrderId || null;
+        if (sourceType === 'plan' && planId && cancelledOrderId && !wixEvent.synthetic) {
+          const standardAdapter = require('../adapters/standard-adapter');
+          const liveOrder = await standardAdapter.findOtherActiveOrderForPlan(
+            { tenantId, accessId: memberId }, planId, cancelledOrderId, { requireHolderSeated: true }
+          );
+          if (liveOrder) {
+            // Only the running cycle: months already paid stay 'completed'.
+            const ownBills = await db.query(
+              `SELECT mb.id FROM member_billing mb
+                WHERE mb.client_id = $1 AND mb.wix_order_id = $2 AND mb.status = 'active'
+                  AND mb.member_master_id = (SELECT member_master_id FROM member_access
+                                              WHERE id = $3 AND client_id = $1)`,
+              [tenantId, cancelledOrderId, memberId]
+            );
+            const cancelledBillIds = await this._cancelBillingRows(
+              ownBills.rows.map(r => r.id), tenantId, memberId, planId, wixEvent
+            );
+            const moved = await standardAdapter.movePlanSourcesToBilling(
+              memberId, tenantId, sourceType, planId, cancelledOrderId, liveOrder.billingId
+            );
+            log.info('revoke.plan.other_order_keeps_door', {
+              clientId: tenantId, memberId,
+              platformMemberId: wixEvent.platformMemberId,
+              planId, cancelledOrderId, liveOrderId: liveOrder.wixOrderId,
+              billsCancelled: cancelledBillIds.length, doorRowsMoved: moved,
+              stage: 'revoke', result: 'skipped', reason: 'other_order_still_paying',
+            });
+            return 'unchanged';
+          }
         }
 
         // DR-050 — capture the billing row(s) this specific plan-cancellation touches
@@ -856,21 +924,7 @@ class GrantRevokeLogic {
         // Wix-verified zero-active-subs case) — never on a holder self-release or
         // sub-member removal, where the plan is still active on Wix.
         if (billingIds.length > 0 && _isGenuineBillingCancellation(wixEvent)) {
-          const updateResult = await db.query(
-            `UPDATE member_billing
-             SET status = 'cancelled', updated_at = NOW()
-             WHERE id = ANY($1) AND client_id = $2 AND status <> 'cancelled'
-             RETURNING id`,
-            [billingIds, tenantId]
-          );
-          if (updateResult.rows.length > 0) {
-            log.info('revoke.billing_cancelled', {
-              clientId: tenantId, memberId, planId,
-              billingIds: updateResult.rows.map(r => r.id),
-              syntheticSource: wixEvent.syntheticSource || null,
-              stage: 'revoke', result: 'success',
-            });
-          }
+          await this._cancelBillingRows(billingIds, tenantId, memberId, planId, wixEvent);
         } else if (billingIds.length > 0) {
           log.info('revoke.billing_status_preserved', {
             clientId: tenantId, memberId, planId,

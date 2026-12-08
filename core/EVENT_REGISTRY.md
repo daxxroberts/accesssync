@@ -55,6 +55,7 @@ New events require an entry before shipping. Events without entries are flagged 
 | `revoke.unknown_event_type` | error | Unrecognised eventType on revoke path |
 | `revoke.billing_cancelled` | info | **PERSISTED (DR-054).** DR-050: member_billing.status flipped to 'cancelled' on a genuine Wix plan/booking end. Money-state change — must be auditable. |
 | `revoke.billing_status_preserved` | info | **PERSISTED (DR-054).** DR-050: billing deliberately left active because the revoke was a seat change (holder release / sub-member removal), not a real cancellation. Explains "why does billing still say active". |
+| `revoke.plan.other_order_keeps_door` | info | **PERSISTED (DR-054).** Re-buy guard: Wix cancelled one order of a plan the member still pays for on another order (they re-bought while the old order was in grace). Only the cancelled order's running bill was cancelled; its door rows moved onto the live order; Kisi untouched. `{ planId, cancelledOrderId, liveOrderId, billsCancelled, doorRowsMoved }`. Added 2026-12-08 (2026-11-05 / 11-10 / 12-07 lockouts). |
 
 ---
 
@@ -75,6 +76,7 @@ New events require an entry before shipping. Events without entries are flagged 
 | `queue.grant.pending_start` | info | Grant parked as pending_start — plan has future start date |
 | `queue.revoke.skip.no_identity` | info | Revoke skipped — member has no identity record |
 | `queue.revoke.holder_lapse.cascade_queued` | info | **PERSISTED via EVENT_REGISTRY.json override.** Wix ended a plan holder's order (`plan.cancelled`, not synthetic) and one active seat on that plan (sub-member with a source row on the same `source_plan_id`) was marked `removing` and queued its own synthetic per-plan revoke (`syntheticSource: holder_lapse.cascade`). One row per seat: `{ holderPlatformMemberId, subAccessId, subPlatformMemberId, planId, jobId, seatTraceId }`. Added 2026-10-15 — before this the seats were left to the observation-only sweep and kept the door indefinitely. |
+| `queue.revoke.holder_lapse.other_order_keeps_seats` | info | **PERSISTED via EVENT_REGISTRY.json override.** Re-buy guard on the seat cascade: the holder's cancelled order is not their only paid order for this plan, so no seat is revoked. `{ holderPlatformMemberId, planId, cancelledOrderId, liveOrderId }`. Added 2026-12-08. |
 | `queue.revoke.holder_lapse.cascade_disabled` | info | **PERSISTED via EVENT_REGISTRY.json override.** `HOLDER_LAPSE_CASCADE=off` kill switch is set: a holder's plan ended and its seats were deliberately NOT queued. |
 | `queue.revoke.holder_lapse.seat_skipped` | warn | A seat on the ended plan is not `active` / has no hardware user / its source row is not `active` (pending, failed): nothing to take back from the door system, so it is left for the Member Hub or sweep. Context: `{ subStatus, sourceStatus, hasHardwareUser }`. |
 | `queue.revoke.holder_lapse.cascade_failed` | error | One seat's `markSubMemberRemoving` or queue add threw; the other seats and the holder's own revoke still proceed. The seat stays at whatever state it reached — check `subStatus` and re-run from the Member Hub. |
