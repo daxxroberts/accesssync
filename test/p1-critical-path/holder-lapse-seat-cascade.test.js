@@ -23,6 +23,7 @@ jest.mock('../../adapters/standard-adapter',   () => ({
   markSubMemberRemoving: jest.fn(), finalizeRevoke: jest.fn(),
   findOtherActiveOrderForPlan: jest.fn(),
 }));
+jest.mock('../../core/wix-order-live',         () => ({ isWixOrderActive: jest.fn() }));
 jest.mock('../../adapters/hardware-adapter',   () => ({ assignRole: jest.fn(), enableAccess: jest.fn() }));
 jest.mock('../../core/grant-revoke',           () => ({ processGrant: jest.fn(), processRevoke: jest.fn() }));
 jest.mock('../../core/plan-mapping-resolver',  () => ({ resolve: jest.fn() }));
@@ -89,6 +90,7 @@ beforeEach(() => {
   seatsAre([]);
   standardAdapter.markSubMemberRemoving.mockResolvedValue(undefined);
   standardAdapter.findOtherActiveOrderForPlan.mockResolvedValue(null);   // no re-buy: the cancelled order is the only one
+  require('../../core/wix-order-live').isWixOrderActive.mockResolvedValue(true); // Wix confirms the other order when asked
   eventQueue.add.mockResolvedValue({ id: 'queued' });
   // The holder's own revoke: identity found, hardware revoke → 'inactive', finalize ok.
   standardAdapter.resolveAndLock.mockResolvedValue({ memberId: 'holder-access', hardwareUserId: '99561846', hardwarePlatform: 'kisi', roleAssignmentIds: ['98601860'] });
@@ -219,5 +221,28 @@ describe('[P1] holder-lapse seat cascade', () => {
     await processJob(holderJob({ wixOrderId: undefined }));
     expect(standardAdapter.findOtherActiveOrderForPlan).not.toHaveBeenCalled();
     expect(eventQueue.add).toHaveBeenCalledTimes(1);
+  });
+
+  // Team review 2026-12-08: a stale 'active' bill (old order Wix already cancelled) must not keep seats.
+  test('the other order\'s bill is stale (Wix says it ended): seats are revoked as before', async () => {
+    seatsAre([seat(1), seat(2)]);
+    standardAdapter.findOtherActiveOrderForPlan.mockResolvedValue({ billingId: 'bill-old', wixOrderId: 'ccffa1d5' });
+    require('../../core/wix-order-live').isWixOrderActive.mockResolvedValue(false);
+
+    await processJob(holderJob({ wixOrderId: 'e1536a5a' }));
+
+    expect(eventQueue.add).toHaveBeenCalledTimes(2);
+    expect(log.warn).toHaveBeenCalledWith('queue.revoke.holder_lapse.other_order_bill_stale',
+      expect.objectContaining({ cancelledOrderId: 'e1536a5a', staleOrderId: 'ccffa1d5' }));
+  });
+
+  test('Wix cannot be read: the re-buy keeps the seats (a Wix outage never removes payers)', async () => {
+    seatsAre([seat(1)]);
+    standardAdapter.findOtherActiveOrderForPlan.mockResolvedValue({ billingId: 'bill-new', wixOrderId: 'e1536a5a' });
+    require('../../core/wix-order-live').isWixOrderActive.mockResolvedValue(null);
+
+    await processJob(holderJob({ wixOrderId: 'ccffa1d5' }));
+
+    expect(eventQueue.add).not.toHaveBeenCalled();
   });
 });

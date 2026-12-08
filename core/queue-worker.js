@@ -131,7 +131,19 @@ async function _cascadeHolderLapse(tenantId, standardEvent, logger, holderJobId)
       { tenantId, platformMemberId, sourcePlatform: standardEvent.sourcePlatform || 'wix' },
       planId, standardEvent.wixOrderId
     );
-    if (liveOrder) {
+    // Same stale-bill check as the plan-cancel guard: Wix must not say the other order
+    // has ended. Unreadable Wix (null) keeps the local answer.
+    const wixSaysLive = liveOrder
+      ? await require('./wix-order-live').isWixOrderActive(tenantId, liveOrder.wixOrderId)
+      : null;
+    if (liveOrder && wixSaysLive === false) {
+      logger.warn('queue.revoke.holder_lapse.other_order_bill_stale', {
+        clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
+        cancelledOrderId: standardEvent.wixOrderId, staleOrderId: liveOrder.wixOrderId,
+        stage: 'revoke', result: 'continue',
+      });
+    }
+    if (liveOrder && wixSaysLive !== false) {
       logger.info('queue.revoke.holder_lapse.other_order_keeps_seats', {
         clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
         cancelledOrderId: standardEvent.wixOrderId, liveOrderId: liveOrder.wixOrderId,

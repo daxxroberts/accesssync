@@ -35,6 +35,13 @@ jest.mock('../../core/member-mailer',         () => ({
   maybeSendAccessSuspendedEmail:  jest.fn(async () => {}),
   maybeSendAccessRestoredEmail:   jest.fn(async () => {}),
 }));
+// Wix's view of which plan orders are ACTIVE. buy() adds the order, cancel() removes it,
+// as Wix would. A test can set mockWix.mode to 'unreadable' (the read fails) or plant a
+// stale bill by leaving Wix and member_billing out of step.
+const mockWix = { active: new Set(), mode: 'ok' };
+jest.mock('../../core/wix-order-live', () => ({
+  isWixOrderActive: jest.fn(async (_t, id) => (mockWix.mode === 'unreadable' ? null : mockWix.active.has(id))),
+}));
 jest.mock('bullmq', () => ({
   Worker: jest.fn().mockImplementation(() => ({ on: () => {} })),
   UnrecoverableError: class UnrecoverableError extends Error {},
@@ -77,6 +84,8 @@ beforeAll(() => realDb.reset(), 60000);
 
 beforeEach(async () => {
   logLines = [];
+  mockWix.active.clear();
+  mockWix.mode = 'ok';
   kisi.reset();
   memberMailer.captureAccessRemovedContext.mockClear();
   await realDb.reset();
@@ -109,14 +118,14 @@ function job(name, event) {
   };
 }
 
-const buy = (order, opts = {}) => processJob(job('grant', {
+const buy = (order, opts = {}) => (mockWix.active.add(order), processJob(job('grant', {
   eventType: 'plan.purchased', planId: opts.plan || PLAN, wixOrderId: order,
   wixSubscriptionId: `sub-${order}`, cycleIndex: opts.cycle || 1,
-}));
-const cancel = (order, opts = {}) => processJob(job('revoke', {
+})));
+const cancel = (order, opts = {}) => (mockWix.active.delete(order), processJob(job('revoke', {
   eventType: 'plan.cancelled', planId: opts.plan || PLAN, wixOrderId: order,
   rawEventType: opts.raw || 'wixPricingPlans.orderCanceled',
-}));
+})));
 
 async function access() {
   const r = await realDb.query(
@@ -307,5 +316,74 @@ describe('[P1] real DB — replay of the November lockouts', () => {
     await expectStillIn(a);
     expect(await bills()).toEqual({ '5fd899d8': 'cancelled', '147721fe': 'active' });
     expect(await doorOrder()).toBe('147721fe');
+  });
+});
+
+// Team review 2026-12-08 (blast radius). Live data showed two old orders (ccffa1d5 Couples,
+// 5fd899d8 First Responder) still 'active' in member_billing although Wix cancelled them in
+// November. The guard must not let such a stale bill keep a door.
+describe('[P1] real DB — stale bills and Wix outages', () => {
+  test('stale bill: the old order is cancelled in Wix but its bill still says active — when the real order cancels, the door goes', async () => {
+    await buy('ccffa1d5');
+    await buy('e1536a5a');
+    mockWix.active.delete('ccffa1d5');      // Wix cancelled it; AccessSync never marked the bill (pre-fix bug)
+    const a = await access();
+
+    await cancel('e1536a5a');
+
+    expect(kisi.canOpen(a.hardware_user_id, FRONT)).toBe(false);
+    expect((await access()).status).toBe('deleted');
+    expect(logged('revoke.plan.other_order_bill_stale')).toBe(true);
+    expect(await bills()).toEqual({ ccffa1d5: 'cancelled', e1536a5a: 'cancelled' }); // stale bill made honest
+    expect(logged('revoke.plan.other_order_keeps_door')).toBe(false);
+  });
+
+  test('Wix cannot be read during a re-buy cancel: the door stays (a Wix outage never removes a payer)', async () => {
+    await buy('order-old');
+    await buy('order-new');
+    const a = await access();
+    mockWix.mode = 'unreadable';
+
+    await cancel('order-old');
+
+    await expectStillIn(a);
+    expect(await bills()).toEqual({ 'order-old': 'cancelled', 'order-new': 'active' });
+  });
+
+  test('Wix is never asked when there is no second order (the normal cancel adds no Wix call)', async () => {
+    const { isWixOrderActive } = require('../../core/wix-order-live');
+    isWixOrderActive.mockClear();
+    await buy('order-1');
+    await cancel('order-1');
+    expect(isWixOrderActive).not.toHaveBeenCalled();
+  });
+});
+
+describe('[P1] real DB — what the screens read after a re-buy cancel', () => {
+  test('exactly one active bill and one door row for the plan (Members page shows one Individual plan, one rate)', async () => {
+    await buy('order-old', { cycle: 1 });
+    await buy('order-old', { cycle: 2 });
+    await buy('order-new');
+    await cancel('order-old');
+
+    const active = await realDb.query(
+      `SELECT wix_order_id FROM member_billing WHERE client_id = $1 AND plan_id = $2 AND status = 'active'`,
+      [tenantId, PLAN]);
+    expect(active.rows.map(r => r.wix_order_id)).toEqual(['order-new']);
+    const doors = await realDb.query(
+      `SELECT count(*)::int n FROM member_access_sources WHERE client_id = $1 AND source_plan_id = $2 AND status = 'active'`,
+      [tenantId, PLAN]);
+    expect(doors.rows[0].n).toBe(1);
+  });
+
+  test('a renewal of the new order after the old cancel keeps working (bill cycle 2 lands on the live order)', async () => {
+    await buy('order-old');
+    await buy('order-new');
+    const a = await access();
+    await cancel('order-old');
+    await buy('order-new', { cycle: 2 });
+
+    await expectStillIn(a);
+    expect(await doorOrder()).toBe('order-new');
   });
 });

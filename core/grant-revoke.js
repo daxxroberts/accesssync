@@ -783,7 +783,31 @@ class GrantRevokeLogic {
           const liveOrder = await standardAdapter.findOtherActiveOrderForPlan(
             { tenantId, accessId: memberId }, planId, cancelledOrderId, { requireHolderSeated: true }
           );
+          // The other order's bill may be stale (the November lockouts left old orders'
+          // bills 'active' after Wix cancelled them). Ask Wix before trusting it: a bill
+          // Wix says is no longer ACTIVE never keeps a door. If Wix can't be read, keep
+          // the local answer (a Wix outage never removes a door; the sweep re-checks).
+          let wixSaysLive = null;
           if (liveOrder) {
+            wixSaysLive = await require('./wix-order-live').isWixOrderActive(tenantId, liveOrder.wixOrderId);
+            if (wixSaysLive === false) {
+              log.warn('revoke.plan.other_order_bill_stale', {
+                clientId: tenantId, memberId,
+                platformMemberId: wixEvent.platformMemberId,
+                planId, cancelledOrderId, staleOrderId: liveOrder.wixOrderId,
+                stage: 'revoke', result: 'continue',
+              });
+              // Wix says that order ended: make its bill honest too (DR-050), so it can't
+              // show as a paid plan or be offered to the guard again.
+              const stale = await db.query(
+                `SELECT id FROM member_billing
+                  WHERE client_id = $1 AND wix_order_id = $2 AND status = 'active'`,
+                [tenantId, liveOrder.wixOrderId]
+              );
+              await this._cancelBillingRows(stale.rows.map(r => r.id), tenantId, memberId, planId, wixEvent);
+            }
+          }
+          if (liveOrder && wixSaysLive !== false) {
             // Only the running cycle: months already paid stay 'completed'.
             const ownBills = await db.query(
               `SELECT mb.id FROM member_billing mb
@@ -802,6 +826,7 @@ class GrantRevokeLogic {
               clientId: tenantId, memberId,
               platformMemberId: wixEvent.platformMemberId,
               planId, cancelledOrderId, liveOrderId: liveOrder.wixOrderId,
+              wixConfirmed: wixSaysLive === true,
               billsCancelled: cancelledBillIds.length, doorRowsMoved: moved,
               stage: 'revoke', result: 'skipped', reason: 'other_order_still_paying',
             });
