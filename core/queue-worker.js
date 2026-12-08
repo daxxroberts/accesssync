@@ -122,6 +122,37 @@ async function _cascadeHolderLapse(tenantId, standardEvent, logger, holderJobId)
   if (eventType !== 'plan.cancelled' || standardEvent.synthetic || !planId || !platformMemberId) return 0;
 
   const eventId = standardEvent.eventId || holderJobId;
+
+  // Re-buy guard (same rule as processRevoke): the holder re-bought this plan and Wix is
+  // cancelling the OLD order. The plan is still paid on the new order, so its seats stay —
+  // cascading here took the seats of a Couples holder who had just re-bought (2026-11-05).
+  if (standardEvent.wixOrderId) {
+    const liveOrder = await standardAdapter.findOtherActiveOrderForPlan(
+      { tenantId, platformMemberId, sourcePlatform: standardEvent.sourcePlatform || 'wix' },
+      planId, standardEvent.wixOrderId
+    );
+    // Same stale-bill check as the plan-cancel guard: Wix must not say the other order
+    // has ended. Unreadable Wix (null) keeps the local answer.
+    const wixSaysLive = liveOrder
+      ? await require('./wix-order-live').isWixOrderActive(tenantId, liveOrder.wixOrderId)
+      : null;
+    if (liveOrder && wixSaysLive === false) {
+      logger.warn('queue.revoke.holder_lapse.other_order_bill_stale', {
+        clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
+        cancelledOrderId: standardEvent.wixOrderId, staleOrderId: liveOrder.wixOrderId,
+        stage: 'revoke', result: 'continue',
+      });
+    }
+    if (liveOrder && wixSaysLive !== false) {
+      logger.info('queue.revoke.holder_lapse.other_order_keeps_seats', {
+        clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,
+        cancelledOrderId: standardEvent.wixOrderId, liveOrderId: liveOrder.wixOrderId,
+        stage: 'revoke', result: 'skipped',
+      });
+      return 0;
+    }
+  }
+
   if (process.env.HOLDER_LAPSE_CASCADE === 'off') {
     logger.info('queue.revoke.holder_lapse.cascade_disabled', {
       clientId: tenantId, eventId, holderPlatformMemberId: platformMemberId, planId,

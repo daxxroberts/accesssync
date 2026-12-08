@@ -1204,6 +1204,75 @@ class StandardAdapter {
   }
 
   /**
+   * Re-buy guard (the 2026-11 "swapped billing rows" lockout). A plan cancel names one Wix
+   * order. Before it takes a door away, is the person still paying for the SAME plan on
+   * ANOTHER order? (They re-bought while the old order sat in its grace period, or hold two.)
+   *
+   * Returns the newest active member_billing row of such an order, or null. A Wix plan order
+   * id never changes on renewal — each cycle adds a bill row with the same wix_order_id — so
+   * "another order" means a genuinely separate purchase, however many months in.
+   *
+   * Identify the person by access id (the revoke itself) or by platform member id (the
+   * holder-lapse cascade, which runs before identity is resolved).
+   * requireHolderSeated: skip orders whose holder used "Leave this plan" (DR-051) — such an
+   * order keeps paying but gives the holder no seat of their own.
+   *
+   * @returns {Promise<{billingId: string, wixOrderId: string}|null>}
+   */
+  async findOtherActiveOrderForPlan(
+    { tenantId, accessId = null, platformMemberId = null, sourcePlatform = 'wix' },
+    planId, cancelledOrderId, { requireHolderSeated = false } = {}
+  ) {
+    if (!tenantId || !planId || !cancelledOrderId || (!accessId && !platformMemberId)) return null;
+    const personFilter = accessId
+      ? `mb.member_master_id = (SELECT member_master_id FROM member_access WHERE id = $4 AND client_id = $1)`
+      : `mb.member_master_id IN (SELECT id FROM member_master
+                                  WHERE client_id = $1 AND source_platform = $5 AND platform_member_id = $4)`;
+    const params = accessId
+      ? [tenantId, planId, cancelledOrderId, accessId]
+      : [tenantId, planId, cancelledOrderId, platformMemberId, sourcePlatform];
+    const r = await db.query(
+      `SELECT mb.id, mb.wix_order_id
+         FROM member_billing mb
+        WHERE mb.client_id = $1
+          AND mb.plan_id = $2
+          AND mb.status = 'active'
+          AND mb.wix_order_id IS NOT NULL
+          AND mb.wix_order_id <> $3
+          ${requireHolderSeated ? 'AND mb.holder_seated IS NOT FALSE' : ''}
+          AND ${personFilter}
+        ORDER BY mb.effective_start DESC NULLS LAST, mb.cycle_index DESC, mb.created_at DESC
+        LIMIT 1`,
+      params
+    );
+    return r.rows.length ? { billingId: r.rows[0].id, wixOrderId: r.rows[0].wix_order_id } : null;
+  }
+
+  /**
+   * Re-buy guard, second half: the cancelled order's door rows move onto the order that is
+   * still paying (toBillingId). Only rows of this plan whose bill belongs to the cancelled
+   * order (or that carry no bill) move; a row already on the live order is left as it is.
+   * Nothing in Kisi changes — the door stays exactly as it was.
+   *
+   * @returns {Promise<number>} rows moved
+   */
+  async movePlanSourcesToBilling(accessId, tenantId, sourceType, planId, cancelledOrderId, toBillingId) {
+    const r = await db.query(
+      `UPDATE member_access_sources mas
+          SET billing_id = $6, updated_at = NOW()
+        WHERE mas.access_id = $1
+          AND mas.client_id = $2
+          AND mas.source_type = $3
+          AND COALESCE(mas.source_plan_id, '') = COALESCE($4, '')
+          AND (mas.billing_id IS NULL
+               OR mas.billing_id IN (SELECT id FROM member_billing
+                                      WHERE client_id = $2 AND wix_order_id = $5))`,
+      [accessId, tenantId, sourceType, planId, cancelledOrderId, toBillingId]
+    );
+    return r.rowCount || 0;
+  }
+
+  /**
    * Records a successful revoke — cleans up member_access_sources and sets member_access status.
    * Core Engine determines targetStatus from eventType; this layer never handles event type strings (DR-023).
    *
@@ -1217,6 +1286,8 @@ class StandardAdapter {
    *                  The "deleted" semantic lives in member_master soft-delete (DR-044) + log.
    *   'revoked'    — legacy alias for 'inactive'.
    *   'cancelled'  — legacy alias for never-provisioned early exit. Access → 'inactive'.
+   *   'unchanged'  — plan cancel of an order the person no longer depends on (re-buy guard):
+   *                  source rows kept, Kisi untouched. Access → recomputed from sources.
    *
    * DR-034: For clearing-state paths, removes source rows from member_access_sources.
    * Remaining-count check (before hardware removeRole call) is the caller's responsibility.
